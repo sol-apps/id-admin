@@ -145,6 +145,7 @@ PBAuth.onChange((user) => {
 $('sign-in').addEventListener('click', () => PBAuth.signIn().catch((e) => say('' + e, 'Sign-in failed')));
 $('gate-sign-in').addEventListener('click', () => PBAuth.signIn().catch((e) => say('' + e, 'Sign-in failed')));
 $('sign-out').addEventListener('click', () => PBAuth.signOut());
+PBAuth.completed.catch((e) => say('' + e, 'Sign-in failed'));
 
 // ── tabs ───────────────────────────────────────────────────────────────────
 document.querySelectorAll('[data-tab]').forEach((btn) => {
