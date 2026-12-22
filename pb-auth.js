@@ -11,7 +11,9 @@
  *
  *   PBAuth.getClient()          PocketBase client, authenticated if signed in
  *   PBAuth.mode()               reviewed runtime access mode (promise)
- *   PBAuth.signIn()             start the OIDC login (returns a promise)
+ *   PBAuth.signIn()             go to the identity provider to sign in; the page comes back
+ *   PBAuth.completed            promise: the sign-in this page load finished (user or
+ *                               null), rejected when the person came back without one
  *   PBAuth.signOut()            clear the local session
  *   PBAuth.user()               the signed-in record, or null
  *   PBAuth.isSignedIn()
@@ -23,8 +25,13 @@
  * fresh sign-in at the identity provider — which is the one moment someone's grant is
  * re-checked. onChange fires with null the moment the session lapses; show a sign-in
  * control at that point and call signIn() from the click. Do not call signIn() on a
- * timer: a popup opened without a user gesture is blocked by the browser, and the
- * person is left looking at a page that silently stopped working.
+ * timer: it leaves the page, and someone mid-way through typing loses their work.
+ *
+ * Sign-in is a full-page round trip, not a popup. PocketBase's popup flow hands the
+ * code to whichever realtime connection the request names, so a page on another site
+ * could collect it (plans/security-review-2026-12-22.md). Here the code comes back only
+ * to this app's own front page, which no other site can read, and is used only if the
+ * state matches the one this tab sent. The person returns to the page they left.
  *
  * Collection rules key on `@request.auth.id`. An app whose rules key on anything the
  * browser can choose has no access control, only decoration.
@@ -109,16 +116,75 @@ const PBAuth = (() => {
 
   // Also the renewal path: a lapsed session is renewed by signing in again, not by
   // refreshing a token locally (the server refuses that). With a live SSO cookie the
-  // popup completes and closes without the person touching it.
+  // round trip takes about a second and nobody touches anything.
+  const PENDING = 'gl_signin';
+  const CALLBACK = location.origin + '/';
+  const PENDING_MS = 10 * 60 * 1000;
+
   async function signIn() {
     if (await mode() !== 'keycloak') {
       throw new Error('this app is public and has no sign-in');
     }
-    // Opens the IdP in a popup and completes the code exchange. If this person has
-    // no grant for this app, the popup shows the IdP's refusal and this rejects —
-    // which is the correct place for that to happen, not here.
-    await client.collection('users').authWithOAuth2({ provider: 'oidc' });
-    return user();
+    const methods = await client.collection('users').listAuthMethods();
+    const provider = ((methods.oauth2 || {}).providers || []).find((p) => p.name === 'oidc');
+    if (!provider) throw new Error('sign-in is not configured for this app');
+    sessionStorage.setItem(PENDING, JSON.stringify({
+      state: provider.state,
+      verifier: provider.codeVerifier,
+      back: location.pathname + location.search + location.hash,
+      at: Date.now(),
+    }));
+    // If this person has no grant for this app, the identity provider refuses and sends
+    // them back with an error, which `completed` reports on the way in.
+    location.assign(provider.authURL + encodeURIComponent(CALLBACK));
+    return new Promise(() => {});   // the page is leaving
+  }
+
+  // Coming back. Read and remove the code from the address straight away, so it is in
+  // no history entry or Referer, then exchange it.
+  function finishSignIn() {
+    const params = new URLSearchParams(location.search);
+    const returnedState = params.get('state');
+    const failed = sessionStorage.getItem(PENDING + '-failed');
+    sessionStorage.removeItem(PENDING + '-failed');
+    if (!returnedState || !(params.has('code') || params.has('error'))) {
+      return failed ? Promise.reject(new Error(failed)) : Promise.resolve(null);
+    }
+    let pending = null;
+    try { pending = JSON.parse(sessionStorage.getItem(PENDING) || 'null'); } catch (err) { /* none */ }
+    sessionStorage.removeItem(PENDING);
+    const code = params.get('code');
+    const refused = params.get('error_description') || params.get('error');
+    for (const k of ['code', 'state', 'session_state', 'iss', 'error', 'error_description', 'error_uri']) {
+      params.delete(k);
+    }
+    const rest = params.toString();
+    history.replaceState(history.state, '', location.pathname + (rest ? '?' + rest : '') + location.hash);
+    return Promise.resolve().then(() => {
+      // Only a sign-in this tab started, recently, with the same state. Anything else
+      // may be someone signing this browser in as themselves; it is dropped.
+      if (!pending || !(Date.now() - pending.at < PENDING_MS) || pending.state !== returnedState) {
+        throw new Error('that sign-in was not started here; please sign in again');
+      }
+      if (refused) throw new Error('sign-in was refused: ' + refused);
+      return client.collection('users').authWithOAuth2Code('oidc', code, pending.verifier, CALLBACK);
+    }).then(() => {
+      goBack(pending);
+      return user();
+    }, (err) => {
+      // Said on the page the person left, which is where they will look for it.
+      if (goBack(pending)) sessionStorage.setItem(PENDING + '-failed', err.message);
+      throw err;
+    });
+  }
+
+  // Back to where they were. Same-origin paths only: "//host" would leave the site.
+  function goBack(pending) {
+    const back = pending && pending.back;
+    if (typeof back !== 'string' || back.charAt(0) !== '/' || back.charAt(1) === '/' ||
+        back.charAt(1) === '\\' || back === location.pathname + location.search + location.hash) return false;
+    location.replace(back);
+    return true;
   }
 
   function signOut() {
@@ -141,5 +207,8 @@ const PBAuth = (() => {
     return client;
   }
 
-  return { getClient, mode, signIn, signOut, user, isSignedIn, isAdmin, onChange };
+  const completed = finishSignIn();
+  completed.catch(() => {});   // reported to whoever asks; never an unhandled rejection
+
+  return { getClient, mode, signIn, signOut, user, isSignedIn, isAdmin, onChange, completed };
 })();
