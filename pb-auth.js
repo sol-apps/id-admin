@@ -125,6 +125,9 @@ const PBAuth = (() => {
     if (await mode() !== 'keycloak') {
       throw new Error('this app is public and has no sign-in');
     }
+    // A lapsed token is still in storage, and PocketBase refuses any request that
+    // carries one, this one included: drop it, or nobody could sign in again.
+    if (!client.authStore.isValid) client.authStore.clear();
     const methods = await client.collection('users').listAuthMethods();
     const provider = ((methods.oauth2 || {}).providers || []).find((p) => p.name === 'oidc');
     if (!provider) throw new Error('sign-in is not configured for this app');
